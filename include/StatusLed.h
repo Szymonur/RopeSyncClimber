@@ -1,7 +1,7 @@
 #pragma once
 class StatusLed {
-public:
+ public:
   void begin();
-  void setSensorsHealthy(bool value);
-  void setConnected(bool value);
+  // Wywoływać w każdym obiegu loop()
+  void update(bool simulated, bool connected, bool recording);
 };
