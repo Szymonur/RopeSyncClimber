@@ -1,13 +1,15 @@
-// RopeSync – firmware ESP32: czujniki -> próbki 20 Hz -> BLE -> aplikacja.
-// Format danych: include/Protocol.h. Źródło odczytów: prawdziwe czujniki albo symulator
-// (ROPESYNC_SIMULATE_SENSORS, ustawiane środowiskiem w platformio.ini).
+// RopeSync – firmware wspinacza: czujniki -> próbki 20 Hz -> ESP-NOW -> urządzenie asekurującego.
+// Format próbki: include/Protocol.h, pakiet radiowy: include/LinkPacket.h.
+// Sesję zaczyna i kończy przycisk albo komenda z aplikacji (telefon -> BLE -> asekurujący -> ESP-NOW).
 #include <Arduino.h>
 #include <string.h>
 #include "Config.h"
+#include "LinkPacket.h"
 #include "Protocol.h"
+#include "RadioLink.h"
 #include "SampleAggregator.h"
 #include "SensorSource.h"
-#include "BleLink.h"
+#include "StartButton.h"
 #include "StatusLed.h"
 
 #if ROPESYNC_SIMULATE_SENSORS
@@ -19,65 +21,77 @@ static RealSensors sensors;
 #endif
 
 static SampleAggregator aggregator(ROPESYNC_SIMULATE_SENSORS != 0);
-static BleLink ble;
+static RadioLink radio;
+static StartButton button;
 static StatusLed leds;
 static String firmwareVersion;
 
-// --- Stan strumienia ---
+// IDLE -> (przycisk 5 s) TARING -> SESSION -> IDLE; komenda START z aplikacji pomija TARING
+enum class State : uint8_t { Idle, Taring, Session };
+static State state = State::Idle;
+static uint32_t tareAtMs = 0;
+
+static constexpr uint32_t PERIOD_MS = 1000 / Config::SAMPLE_RATE_HZ;
 static uint8_t sessionTag = 0;
-static bool sessionActive = false;  // od START do STOP
+static uint8_t calId = 0;
 static bool linkUp = false;
-static uint32_t rateHz = Config::DEFAULT_RATE_HZ;
-static uint32_t periodMs = 1000 / Config::DEFAULT_RATE_HZ;
-static uint32_t sessionStartMs = 0, nextTickMs = 0, seq = 0, overruns = 0;
-static uint8_t frame[Proto::frameSize(Proto::MAX_SAMPLES_PER_FRAME)];
-static uint8_t buffered = 0;
+static uint32_t streamStartMs = 0, nextTickMs = 0, seq = 0;
+static uint16_t overruns = 0;
 static uint8_t lastStatus = 0;
 static uint32_t nextDebugMs = 0;
+// Ostatnio zakończona sesja – powtarzana w każdym pakiecie
+static bool hasEnded = false;
+static uint8_t endedSession = 0;
+static uint32_t endedSamples = 0;
 
-static_assert(Config::SAMPLES_PER_FRAME >= 1 && Config::SAMPLES_PER_FRAME <= Proto::MAX_SAMPLES_PER_FRAME, "SAMPLES_PER_FRAME");
-static_assert(Config::SYNC_SAMPLES_PER_FRAME >= 1 && Config::SYNC_SAMPLES_PER_FRAME <= Proto::MAX_SAMPLES_PER_FRAME, "SYNC_SAMPLES_PER_FRAME");
+static bool due(uint32_t now, uint32_t at) { return static_cast<int32_t>(now - at) >= 0; }
 
 // ---------------------------------------------------------------------------
 
-static void putSample(uint8_t index, const Proto::WireSample& s) {
-  memcpy(frame + Proto::HEADER_SIZE + index * Proto::SAMPLE_SIZE, &s, Proto::SAMPLE_SIZE);
-}
-
-static void sendFrame(uint8_t type, uint8_t count) {
-  if (count == 0) return;
-  Proto::FrameHeader h = {type, Proto::VERSION, count, sessionTag};
-  memcpy(frame, &h, sizeof(h));
-  ble.sendFrame(frame, Proto::frameSize(count));
-}
-
-static String optInt(bool valid, long value) { return valid ? String(value) : String(); }
-static String optFloat(bool valid, float value, int digits) { return valid ? String(value, digits) : String(); }
-
-// CAL:<znacznik>:<t_ms>:<load_tare_raw>:<load_counts_per_n>:<p0_pa>:<ref_qw>:<ref_qx>:<ref_qy>:<ref_qz>:<temp_c>
-static void sendCal(const Reference& r, uint8_t tag, uint32_t tMs, float countsPerN) {
-  String s = "CAL:" + String(tag) + ":" + String(tMs) + ":" + optInt(r.loadValid, r.loadTareRaw) + ":" +
-             optFloat(countsPerN > 0, countsPerN, 4) + ":" + optFloat(r.pressureValid, r.p0Pa, 2) + ":" +
-             optFloat(r.quatValid, r.qw, 6) + ":" + optFloat(r.quatValid, r.qx, 6) + ":" +
-             optFloat(r.quatValid, r.qy, 6) + ":" + optFloat(r.quatValid, r.qz, 6) + ":" +
-             optFloat(r.tempValid, r.tempC, 2);
-  ble.sendText(s);
-}
-
-static void sendCurrentCal() {
+static Link::CalPayload makeCal() {
+  using namespace Link;
   const Reference& r = aggregator.reference();
-  int32_t t = static_cast<int32_t>(r.atMs - sessionStartMs);
-  sendCal(r, sessionTag, t > 0 ? static_cast<uint32_t>(t) : 0, sensors.loadCountsPerN());
+  const float scale = sensors.loadCountsPerN();
+  CalPayload c{};
+  c.calId = calId;
+  if (r.loadValid) { c.flags |= CalFlags::LOAD; c.loadTareRaw = r.loadTareRaw; }
+  if (scale > 0) { c.flags |= CalFlags::SCALE; c.loadCountsPerN = scale; }
+  if (r.pressureValid) { c.flags |= CalFlags::PRESSURE; c.p0Pa = r.p0Pa; }
+  if (r.quatValid) {
+    c.flags |= CalFlags::QUAT;
+    c.qw = Proto::toI16(r.qw, Proto::QUAT_LSB);
+    c.qx = Proto::toI16(r.qx, Proto::QUAT_LSB);
+    c.qy = Proto::toI16(r.qy, Proto::QUAT_LSB);
+    c.qz = Proto::toI16(r.qz, Proto::QUAT_LSB);
+  }
+  if (r.tempValid) { c.flags |= CalFlags::TEMP; c.tempCentiC = Proto::toI16(r.tempC, 100.0f); }
+  return c;
 }
 
-// Nowa numeracja próbek; znacznik sesji odróżnia ramki starej i nowej numeracji
+static Link::StatusPayload makeStatus() {
+  using namespace Link;
+  StatusPayload s{};
+  if (state == State::Session) s.flags |= StatusFlags::SESSION;
+  if (state == State::Taring) s.flags |= StatusFlags::TARING;
+  if (ROPESYNC_SIMULATE_SENSORS) s.flags |= StatusFlags::SIMULATED;
+  if (hasEnded) s.flags |= StatusFlags::ENDED;
+  s.lastCmdId = radio.lastCommandId();
+  s.rateHz = Config::SAMPLE_RATE_HZ;
+  s.sensors = lastStatus;
+  s.overruns = overruns;
+  s.endedSession = endedSession;
+  s.endedSamples = endedSamples;
+  memcpy(s.firmware, firmwareVersion.c_str(), std::min(sizeof(s.firmware), static_cast<size_t>(firmwareVersion.length())));
+  return s;
+}
+
+// Nowa numeracja próbek; znacznik odróżnia ramki starej i nowej numeracji
 static void resetStream(uint32_t now) {
   sessionTag++;
   seq = 0;
   overruns = 0;
-  buffered = 0;
-  sessionStartMs = now;
-  nextTickMs = now + periodMs;
+  streamStartMs = now;
+  nextTickMs = now + PERIOD_MS;
   aggregator.resetWindow();
 }
 
@@ -92,127 +106,97 @@ static void captureFullReference(uint32_t now) {
 #endif
   aggregator.resetWindow();
   aggregator.captureReference(now, true, true, true);
+  calId++;
 }
 
-// Strumień na żywo ze stałym taktem (bez dryfu jak przy delay())
+static void startSession(uint32_t now) {
+  resetStream(now);
+  captureFullReference(now);
+  state = State::Session;
+  Serial.printf("[SESJA] start, znacznik %u\n", sessionTag);
+}
+
+static void stopSession(uint32_t now) {
+  state = State::Idle;
+  hasEnded = true;
+  endedSession = sessionTag;
+  endedSamples = seq;
+  Serial.printf("[SESJA] koniec, próbki: %lu\n", static_cast<unsigned long>(seq));
+  resetStream(now);
+}
+
+static void handleButton(uint32_t now) {
+  button.update(now);
+  switch (state) {
+    case State::Idle:
+      if (!button.held()) break;
+      state = State::Taring;
+      tareAtMs = now + Config::BUTTON_TARE_DELAY_MS;
+      Serial.println("[SESJA] pusc przycisk i nie ruszaj - zaraz tara");
+      break;
+    case State::Taring:
+      if (button.pressed()) {  // ponowne wciśnięcie przed startem = rezygnacja
+        button.consume();
+        state = State::Idle;
+        Serial.println("[SESJA] start anulowany");
+      } else if (button.down()) {
+        tareAtMs = now + Config::BUTTON_TARE_DELAY_MS;  // czekamy na puszczenie przycisku
+      }
+      break;
+    case State::Session:
+      if (button.held()) stopSession(now);
+      break;
+  }
+}
+
+static void handleCommands(uint32_t now) {
+  RadioCommands c = radio.take();
+  if (c.stop) {
+    if (state == State::Session) stopSession(now);
+    else state = State::Idle;
+  }
+  if (c.start) {
+    if (state != State::Session) startSession(now);  // inaczej sesja już trwa, np. z przycisku
+  }
+  if (c.tare) {
+    // TARA = zero wysokości (nowe p0). Tensometr i orientację zeruje tylko START.
+    aggregator.captureReference(now, false, true, false);
+    calId++;
+  }
+}
+
+// Strumień ze stałym taktem (bez dryfu jak przy delay())
 static void tick(uint32_t now) {
-  if (static_cast<int32_t>(now - nextTickMs) < 0) return;
-  // Za duże opóźnienie (np. blokada BLE) – nie nadrabiamy serią, tylko liczymy przepełnienie
-  if (static_cast<int32_t>(now - nextTickMs) > static_cast<int32_t>(periodMs * 5)) {
-    overruns++;
+  if (!due(now, nextTickMs)) return;
+  // Za duże opóźnienie – nie nadrabiamy serią, tylko liczymy przepełnienie
+  if (static_cast<int32_t>(now - nextTickMs) > static_cast<int32_t>(PERIOD_MS * 5)) {
+    if (overruns < UINT16_MAX) overruns++;
     nextTickMs = now;
   }
-  nextTickMs += periodMs;
+  nextTickMs += PERIOD_MS;
 
   Proto::WireSample s;
   aggregator.emit(now, s);
   lastStatus = s.status;
-  if (!linkUp) return;  // bez telefonu tylko domykamy okno (diody dalej pokazują stan czujników)
-
   s.seq = seq++;
-  s.t_ms = now - sessionStartMs;
-  putSample(buffered++, s);
-  if (buffered >= Config::SAMPLES_PER_FRAME) {
-    sendFrame(Proto::FRAME_LIVE, buffered);
-    buffered = 0;
-  }
-}
-
-// Tryb SYNC: wysyła rekordy "z pamięci" najszybciej, jak pozwala BLE.
-// Pamięci na prawdziwe dane jeszcze nie ma – w symulacji generujemy 5 min nagrania.
-static void runSync() {
-  buffered = 0;
-#if ROPESYNC_SIMULATE_SENSORS
-  Serial.println("[SYNC] start");
-  SimSensors memory;
-  SampleAggregator memAgg(true);
-  memory.restartScenario(0, 1000);
-  for (uint32_t t = 0u - 1000u; t != 0; t += 5) pollSensors(memory, memAgg, t);
-  memAgg.resetWindow();
-  memAgg.captureReference(0, true, true, true);
-
-  ble.sendText("META:" + String(Config::SYNC_RECORDS));
-  delay(30);
-  sendCal(memAgg.reference(), sessionTag, 0, memory.loadCountsPerN());
-  delay(30);
-
-  uint32_t virtualMs = 0, sent = 0;
-  while (sent < Config::SYNC_RECORDS && !ble.syncCancelled()) {
-    uint8_t count = 0;
-    while (count < Config::SYNC_SAMPLES_PER_FRAME && sent < Config::SYNC_RECORDS) {
-      uint32_t windowEnd = virtualMs + periodMs;
-      for (uint32_t t = virtualMs + 5; static_cast<int32_t>(windowEnd - t) >= 0; t += 5) pollSensors(memory, memAgg, t);
-      virtualMs = windowEnd;
-      Proto::WireSample s;
-      memAgg.emit(virtualMs, s);
-      s.seq = sent++;
-      s.t_ms = virtualMs;
-      putSample(count++, s);
-    }
-    sendFrame(Proto::FRAME_SYNC, count);
-    delay(Config::SYNC_FRAME_DELAY_MS);
-  }
-  Serial.printf("[SYNC] wysłano %lu rekordów\n", static_cast<unsigned long>(sent));
-#else
-  ble.sendText("META:0");
-  delay(30);
-#endif
-  if (ble.connected()) ble.sendText("END");
-  resetStream(millis());
-}
-
-static void handleCommands(const BleCommands& c, uint32_t now) {
-  if (c.rateHz > 0) {
-    uint32_t hz = static_cast<uint32_t>(c.rateHz);
-    if (hz < Config::MIN_RATE_HZ) hz = Config::MIN_RATE_HZ;
-    if (hz > Config::MAX_RATE_HZ) hz = Config::MAX_RATE_HZ;
-    rateHz = hz;
-    periodMs = 1000 / rateHz;
-    nextTickMs = now + periodMs;
-    ble.sendText("ACK:RATE:" + String(rateHz));
-  }
-
-  if (c.stop) {
-    // Najpierw resztka bufora, potem ACK z licznikiem – telefon wylicza z niego zgubione próbki
-    sendFrame(Proto::FRAME_LIVE, buffered);
-    buffered = 0;
-    ble.sendText("ACK:STOP:" + String(sessionTag) + ":" + String(seq) + ":" + String(overruns));
-    sessionActive = false;
-    resetStream(now);
-  }
-
-  if (c.start) {
-    resetStream(now);
-    captureFullReference(now);
-    sessionActive = true;
-    // ACK wychodzi PRZED pierwszą ramką nowej sesji (powiadomienia jednej charakterystyki są uporządkowane)
-    ble.sendText("ACK:START:" + String(sessionTag) + ":" + String(rateHz) + ":" + firmwareVersion);
-    sendCurrentCal();
-  }
-
-  if (c.tare) {
-    // TARA = zero wysokości (nowe p0). Tensometr i orientację zeruje tylko START.
-    aggregator.captureReference(now, false, true, false);
-    ble.sendText("ACK:TARE");
-    sendCurrentCal();
-  }
-
-  if (c.info) {
-    ble.sendText("INFO:" + String(Proto::VERSION) + ":" + String(rateHz) + ":" + firmwareVersion);
-    sendCurrentCal();
-  }
-
-  if (c.sync && !sessionActive) runSync();
+  s.t_ms = now - streamStartMs;
+  // Od razu w eter, w sesji i poza nią (podgląd). Co nie dojdzie, przepada.
+  const int32_t calAge = static_cast<int32_t>(aggregator.reference().atMs - streamStartMs);
+  radio.send(sessionTag, s, makeStatus(), calAge > 0 ? static_cast<uint32_t>(calAge) : 0, makeCal());
 }
 
 static void debugPrint(uint32_t now) {
-  if (static_cast<int32_t>(now - nextDebugMs) < 0) return;
+  if (!due(now, nextDebugMs)) return;
   nextDebugMs = now + 2000;
   using namespace Proto::StatusBits;
-  Serial.printf("[%s] tel:%s sesja:%s znacznik:%u seq:%lu status:0x%02X (HX:%c IMU:%c BARO:%c)\n",
-                ROPESYNC_SIMULATE_SENSORS ? "SYM" : "CZUJ", linkUp ? "tak" : "nie", sessionActive ? "tak" : "nie",
-                sessionTag, static_cast<unsigned long>(seq), lastStatus, (lastStatus & LOAD_OK) ? '+' : '-',
-                (lastStatus & IMU_OK) ? '+' : '-', (lastStatus & BARO_OK) ? '+' : '-');
+  Serial.printf("[%s] lacznosc:%s sesja:%s znacznik:%u seq:%lu status:0x%02X (HX:%c IMU:%c BARO:%c)\n",
+                ROPESYNC_SIMULATE_SENSORS ? "SYM" : "CZUJ", linkUp ? "tak" : "nie",
+                state == State::Session ? "tak" : "nie", sessionTag, static_cast<unsigned long>(seq), lastStatus,
+                (lastStatus & LOAD_OK) ? '+' : '-', (lastStatus & IMU_OK) ? '+' : '-', (lastStatus & BARO_OK) ? '+' : '-');
+  const RadioStats r = radio.takeStats();
+  Serial.printf("[RADIO] wyslane:%u pominiete:%u bledy:%u", r.sent, r.skipped, r.errors);
+  if (linkUp) Serial.printf(" | u asekurujacego: dochodzi %u%%, sygnal %d dBm", radio.receivedPercent(), radio.signalDbm());
+  Serial.println();
 }
 
 // ---------------------------------------------------------------------------
@@ -221,41 +205,44 @@ void setup() {
   Serial.begin(115200);
   firmwareVersion = String(ROPESYNC_SIMULATE_SENSORS ? "sim-" : "") + Config::FIRMWARE_VERSION;
   Serial.println();
-  Serial.println("RopeSync firmware " + firmwareVersion + ", protokół v" + String(Proto::VERSION));
+  Serial.println("RopeSync wspinacz, firmware " + firmwareVersion);
 #if ROPESYNC_SIMULATE_SENSORS
   Serial.println("!!! TRYB SYMULACJI – dane są generowane, czujniki nie są odczytywane !!!");
 #endif
 
   leds.begin();
+  button.begin();
   sensors.begin();
-  ble.begin(Config::BLE_NAME);
+  // Losowy początek: po restarcie wspinacza asekurujący nie pomyli nowego strumienia ze starym
+  sessionTag = static_cast<uint8_t>(esp_random());
+  radio.begin();
 
   uint32_t now = millis();
   resetStream(now);
   captureFullReference(now);
-  Serial.println("Gotowe, czekam na połączenie BLE...");
+  Serial.println("Gotowe: start przyciskiem albo z aplikacji.");
 }
 
 void loop() {
   uint32_t now = millis();
   pollSensors(sensors, aggregator, now);
 
-  bool connected = ble.connected();
-  if (connected && !linkUp) {
-    // Nowe połączenie = nowa numeracja strumienia i świeże odniesienie dla podglądu
+  bool connected = radio.connected();
+  if (connected && !linkUp && state == State::Idle) {
+    // Świeże odniesienie dla podglądu na żywo. W trakcie sesji łączność niczego nie zeruje.
     resetStream(now);
     captureFullReference(now);
   }
-  if (!connected && linkUp) sessionActive = false;  // aplikacja zamknie sesję jako przerwaną
   linkUp = connected;
 
-  BleCommands commands = ble.take();
-  if (connected) handleCommands(commands, now);
+  handleButton(now);
+  handleCommands(now);
+  if (state == State::Taring && due(now, tareAtMs)) startSession(now);
 
   tick(millis());
-  ble.maintain();
 
-  leds.update(ROPESYNC_SIMULATE_SENSORS != 0, connected, sessionActive);
+  leds.update(ROPESYNC_SIMULATE_SENSORS != 0, connected, state == State::Session, state == State::Taring,
+              button.counting());
   debugPrint(now);
   delay(1);
 }

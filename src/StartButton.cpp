@@ -1,15 +1,25 @@
 #include "StartButton.h"
-#include "Config.h"
 #include <Arduino.h>
-void StartButton::begin(){if(Config::START_BUTTON_PIN>=0) pinMode(Config::START_BUTTON_PIN,INPUT_PULLUP);}
-bool StartButton::pressed(){
-  if(Config::START_BUTTON_PIN<0) return false;
-  bool current=digitalRead(Config::START_BUTTON_PIN)==HIGH;
-  if(current!=lastRead_) changedMs_=millis();
-  lastRead_=current;
-  if(current!=stable_ && millis()-changedMs_>=Config::BUTTON_DEBOUNCE_MS){
-    stable_=current;
-    return !stable_;
+#include "Config.h"
+
+void StartButton::begin() {
+  if (Config::START_BUTTON_PIN >= 0) pinMode(Config::START_BUTTON_PIN, INPUT_PULLUP);
+}
+
+void StartButton::update(uint32_t nowMs) {
+  pressedNow_ = heldNow_ = false;
+  if (Config::START_BUTTON_PIN < 0) return;
+  const bool read = digitalRead(Config::START_BUTTON_PIN) == LOW;
+  if (read != lastRead_) changedMs_ = nowMs;
+  lastRead_ = read;
+  if (read != down_ && nowMs - changedMs_ >= Config::BUTTON_DEBOUNCE_MS) {
+    down_ = read;
+    fired_ = false;
+    pressedNow_ = down_;
+    downSinceMs_ = nowMs;
   }
-  return false;
+  if (down_ && !fired_ && nowMs - downSinceMs_ >= Config::BUTTON_HOLD_MS) {
+    fired_ = true;
+    heldNow_ = true;
+  }
 }
